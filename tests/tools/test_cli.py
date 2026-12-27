@@ -629,7 +629,7 @@ class TestCLI(TestCase):
         self.assertEqual(result.exit_code, 1)
         self.assertIn('dsts and amounts should be the same length', result.output.strip())
 
-        # Without an explicit ots_key_index and with nothing typed at the prompt, nothing is signed
+        # Without --ots_key_index the index is asked for, and the typed index is the one used
         result = self.runner.invoke(qrl_cli, [
             "tx_transfer",
             "--src=0",
@@ -638,9 +638,9 @@ class TestCLI(TestCase):
             "--amounts=1",
             "--message_data=",
             "--fee=0"
-        ])
-        self.assertEqual(result.exit_code, 1)
-        self.assertNotIn('signature', result.output)
+        ], input='3\n')
+        self.assertIn('OTS key index', result.output)
+        self.assertIn('"signature": "00000003', result.output)
 
     @mock.patch('qrl.cli.qrl_pb2_grpc.PublicAPIStub', autospec=True)
     def test_tx_token(self, mock_stub):
