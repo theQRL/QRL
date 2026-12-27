@@ -15,6 +15,7 @@ from qrl.core import config
 from qrl.core.Wallet import Wallet, WalletDecryptionError
 from qrl.core.misc.helper import parse_hexblob, parse_qaddress
 from qrl.core.MultiSigAddressState import MultiSigAddressState
+from qrl.core.PaginatedBitfield import PaginatedBitfield
 from qrl.core.txs.MessageTransaction import MessageTransaction
 from qrl.core.txs.SlaveTransaction import SlaveTransaction
 from qrl.core.txs.TokenTransaction import TokenTransaction
@@ -95,6 +96,35 @@ def validate_ots_index(ots_key_index, src_xmss, prompt=True):
             quit(1)
 
     return ots_key_index
+
+
+def check_ots_index_with_node(ctx, src_xmss, ots_key_index):
+    """
+    Asks the connected node whether it has the OTS key index recorded as used.
+    The answer is one node's view of confirmed transactions; it is an aid, not a record of OTS use.
+    """
+    try:
+        page = ots_key_index // config.dev.ots_tracking_per_page + 1
+        stub = ctx.obj.get_stub_public_api()
+        resp = stub.GetOTS(qrl_pb2.GetOTSReq(address=src_xmss.address, page_from=page, page_count=1),
+                           timeout=CONNECTION_TIMEOUT)
+        ots_bitfield = None
+        for item in resp.ots_bitfield_by_page:
+            if item.page_number == page:
+                ots_bitfield = list(item.ots_bitfield)
+        used = PaginatedBitfield.ots_key_reuse(ots_bitfield, ots_key_index)
+    except Exception:
+        click.echo("Could not check OTS key index {} with the node. "
+                   "Check your own record of used OTS key indexes.".format(ots_key_index), err=True)
+        return
+
+    if used:
+        click.echo("The node reports OTS key index {} as already used. Nothing was signed.".format(ots_key_index),
+                   err=True)
+        quit(1)
+
+    click.echo("The node reports OTS key index {} as unused. This is one node's view of confirmed transactions; "
+               "check your own record of used OTS key indexes.".format(ots_key_index), err=True)
 
 
 def get_item_from_wallet(wallet, wallet_idx):
@@ -477,7 +507,8 @@ def tx_push(ctx, txblob):
 @click.option('--addr_to', type=str, default='', prompt=True, help='QRL Address receiving this message (optional)')
 @click.option('--message', type=str, prompt=True, help='Message (max 80 bytes)')
 @click.option('--fee', type=Decimal, default=0.0, prompt=True, help='fee in Quanta')
-@click.option('--ots_key_index', default=1, prompt=True, help='OTS key Index (1..XMSS num signatures)')
+@click.option('--ots_key_index', type=int, prompt='OTS key index (must not have been used before)',
+              help='OTS key index (0..XMSS num signatures - 1), never reuse an index')
 @click.pass_context
 def tx_message(ctx, src, master, addr_to, message, fee, ots_key_index):
     """
@@ -492,6 +523,7 @@ def tx_message(ctx, src, master, addr_to, message, fee, ots_key_index):
         address_src_pk = src_xmss.pk
 
         ots_key_index = validate_ots_index(ots_key_index, src_xmss)
+        check_ots_index_with_node(ctx, src_xmss, ots_key_index)
         src_xmss.set_ots_index(ots_key_index)
 
         message = message.encode()
@@ -530,7 +562,8 @@ def tx_message(ctx, src, master, addr_to, message, fee, ots_key_index):
 @click.option('--master', type=str, default='', prompt=True, help='master QRL address')
 @click.option('--threshold', default=0, prompt=True, help='Threshold')
 @click.option('--fee', type=Decimal, default=0.0, prompt=True, help='fee in Quanta')
-@click.option('--ots_key_index', default=1, prompt=True, help='OTS key Index (1..XMSS num signatures)')
+@click.option('--ots_key_index', type=int, prompt='OTS key index (must not have been used before)',
+              help='OTS key index (0..XMSS num signatures - 1), never reuse an index')
 @click.pass_context
 def tx_multi_sig_create(ctx, src, master, threshold, fee, ots_key_index):
     """
@@ -555,6 +588,7 @@ def tx_multi_sig_create(ctx, src, master, threshold, fee, ots_key_index):
         address_src_pk = src_xmss.pk
 
         ots_key_index = validate_ots_index(ots_key_index, src_xmss)
+        check_ots_index_with_node(ctx, src_xmss, ots_key_index)
         src_xmss.set_ots_index(ots_key_index)
 
         master_addr = None
@@ -598,7 +632,8 @@ def tx_multi_sig_create(ctx, src, master, threshold, fee, ots_key_index):
 @click.option('--amounts', type=str, prompt=True, help='List of amounts to transfer (Quanta)')
 @click.option('--expiry_block_number', type=int, prompt=True, help='Expiry Blocknumber')
 @click.option('--fee', type=Decimal, default=0.0, prompt=True, help='fee in Quanta')
-@click.option('--ots_key_index', default=1, help='OTS key Index (1..XMSS num signatures)')
+@click.option('--ots_key_index', type=int, prompt='OTS key index (must not have been used before)',
+              help='OTS key index (0..XMSS num signatures - 1), never reuse an index')
 @click.pass_context
 def tx_multi_sig_spend(ctx, src, master, multi_sig_address, dsts, amounts, expiry_block_number, fee, ots_key_index):
     """
@@ -629,6 +664,7 @@ def tx_multi_sig_spend(ctx, src, master, multi_sig_address, dsts, amounts, expir
         address_src_pk = src_xmss.pk
 
         ots_key_index = validate_ots_index(ots_key_index, src_xmss)
+        check_ots_index_with_node(ctx, src_xmss, ots_key_index)
         src_xmss.set_ots_index(ots_key_index)
 
         signing_object = src_xmss
@@ -698,7 +734,8 @@ def tx_unbase64(tx_json_str):
 @click.option('--amounts', type=str, prompt=True, help='List of amounts to transfer (Quanta)')
 @click.option('--message_data', type=str, default='', help='Message (Optional)')
 @click.option('--fee', type=Decimal, default=0.0, prompt=True, help='fee in Quanta')
-@click.option('--ots_key_index', default=1, help='OTS key Index (1..XMSS num signatures)')
+@click.option('--ots_key_index', type=int, prompt='OTS key index (must not have been used before)',
+              help='OTS key index (0..XMSS num signatures - 1), never reuse an index')
 @click.pass_context
 def tx_transfer(ctx, src, master, dsts, amounts, message_data, fee, ots_key_index):
     """
@@ -730,6 +767,7 @@ def tx_transfer(ctx, src, master, dsts, amounts, message_data, fee, ots_key_inde
         address_src_pk = src_xmss.pk
 
         ots_key_index = validate_ots_index(ots_key_index, src_xmss)
+        check_ots_index_with_node(ctx, src_xmss, ots_key_index)
         src_xmss.set_ots_index(ots_key_index)
 
         signing_object = src_xmss
@@ -788,7 +826,8 @@ def tx_transfer(ctx, src, master, dsts, amounts, message_data, fee, ots_key_inde
 @click.option('--owner', default='', prompt=True, help='Owner QRL address')
 @click.option('--decimals', default=0, prompt=True, help='decimals')
 @click.option('--fee', type=Decimal, default=0.0, prompt=True, help='fee in Quanta')
-@click.option('--ots_key_index', default=1, prompt=True, help='OTS key Index (1..XMSS num signatures)')
+@click.option('--ots_key_index', type=int, prompt='OTS key index (must not have been used before)',
+              help='OTS key index (0..XMSS num signatures - 1), never reuse an index')
 @click.pass_context
 def tx_token(ctx, src, master, symbol, name, owner, decimals, fee, ots_key_index):
     """
@@ -818,6 +857,7 @@ def tx_token(ctx, src, master, symbol, name, owner, decimals, fee, ots_key_index
         address_src_pk = src_xmss.pk
 
         ots_key_index = validate_ots_index(ots_key_index, src_xmss)
+        check_ots_index_with_node(ctx, src_xmss, ots_key_index)
         src_xmss.set_ots_index(ots_key_index)
 
         address_owner = parse_qaddress(owner)
@@ -868,7 +908,8 @@ def tx_token(ctx, src, master, symbol, name, owner, decimals, fee, ots_key_index
 @click.option('--amounts', type=str, prompt=True, help='List of amounts to transfer (Quanta)')
 @click.option('--decimals', default=0, prompt=True, help='decimals')
 @click.option('--fee', type=Decimal, default=0.0, prompt=True, help='fee in Quanta')
-@click.option('--ots_key_index', default=1, prompt=True, help='OTS key Index (1..XMSS num signatures)')
+@click.option('--ots_key_index', type=int, prompt='OTS key index (must not have been used before)',
+              help='OTS key index (0..XMSS num signatures - 1), never reuse an index')
 @click.pass_context
 def tx_transfertoken(ctx, src, master, token_txhash, dsts, amounts, decimals, fee, ots_key_index):
     """
@@ -896,6 +937,7 @@ def tx_transfertoken(ctx, src, master, token_txhash, dsts, amounts, decimals, fe
         address_src_pk = src_xmss.pk
 
         ots_key_index = validate_ots_index(ots_key_index, src_xmss)
+        check_ots_index_with_node(ctx, src_xmss, ots_key_index)
         src_xmss.set_ots_index(ots_key_index)
 
     except KeyboardInterrupt:
@@ -930,7 +972,8 @@ def tx_transfertoken(ctx, src, master, token_txhash, dsts, amounts, decimals, fe
 @click.option('--access_type', default=0, type=int, prompt=True, help='0 - All Permission, 1 - Only Mining Permission')
 @click.option('--fee', type=Decimal, default=0.0, prompt=True, help='fee (Quanta)')
 @click.option('--pk', default=0, prompt=False, help='public key (when local wallet is missing)')
-@click.option('--ots_key_index', default=1, prompt=False, help='OTS index (when local wallet is missing)')
+@click.option('--ots_key_index', type=int, prompt='OTS key index (must not have been used before)',
+              help='OTS key index (0..XMSS num signatures - 1), never reuse an index')
 @click.pass_context
 def slave_tx_generate(ctx, src, master, number_of_slaves, access_type, fee, pk, ots_key_index):
     """
@@ -940,6 +983,7 @@ def slave_tx_generate(ctx, src, master, number_of_slaves, access_type, fee, pk, 
         _, src_xmss = _select_wallet(ctx, src)
 
         ots_key_index = validate_ots_index(ots_key_index, src_xmss)
+        check_ots_index_with_node(ctx, src_xmss, ots_key_index)
         src_xmss.set_ots_index(ots_key_index)
 
         if src_xmss:
