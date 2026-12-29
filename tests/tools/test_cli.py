@@ -293,7 +293,7 @@ class TestCLI(TestCase):
         # Simplest use case
         result = self.runner.invoke(qrl_cli, [
             "slave_tx_generate", "--src=0", "--master={}".format(master_address),
-            "--number_of_slaves=1", "--access_type=0", "--fee=0"
+            "--number_of_slaves=1", "--access_type=0", "--fee=0", "--ots_key_index=0"
         ])
         print(result.output)
         print(result.exc_info)
@@ -304,7 +304,7 @@ class TestCLI(TestCase):
         os.remove('slaves.json')
         result = self.runner.invoke(qrl_cli, [
             "slave_tx_generate", "--src=0", "--master={}".format(master_address),
-            "--number_of_slaves=5", "--access_type=0", "--fee=0"
+            "--number_of_slaves=5", "--access_type=0", "--fee=0", "--ots_key_index=0"
         ])
         self.assertEqual(result.exit_code, 0)
         self.assertTrue(os.path.exists('slaves.json'))
@@ -313,7 +313,7 @@ class TestCLI(TestCase):
         os.remove('slaves.json')
         result = self.runner.invoke(qrl_cli, [
             "slave_tx_generate", "--src=0", "--master={}".format(master_address),
-            "--number_of_slaves=5", "--access_type=1", "--fee=0"
+            "--number_of_slaves=5", "--access_type=1", "--fee=0", "--ots_key_index=0"
         ])
         self.assertEqual(result.exit_code, 0)
         self.assertTrue(os.path.exists('slaves.json'))
@@ -346,7 +346,7 @@ class TestCLI(TestCase):
         # It shouldn't allow > 100 slaves.
         result = self.runner.invoke(qrl_cli, [
             "slave_tx_generate", "--src=0", "--master={}".format(master_address),
-            "--number_of_slaves=101", "--access_type=0", "--fee=0"
+            "--number_of_slaves=101", "--access_type=0", "--fee=0", "--ots_key_index=0"
         ])
         self.assertNotEqual(result.exit_code, 0)
         self.assertFalse(os.path.exists('slaves.json'))
@@ -362,7 +362,7 @@ class TestCLI(TestCase):
         # Negative fees shoudn't work.
         result = self.runner.invoke(qrl_cli, [
             "slave_tx_generate", "--src=0", "--master={}".format(master_address),
-            "--number_of_slaves=1", "--access_type=0", "--fee=-1"
+            "--number_of_slaves=1", "--access_type=0", "--fee=-1", "--ots_key_index=0"
         ])
         self.assertNotEqual(result.exit_code, 0)
         self.assertFalse(os.path.exists('slaves.json'))
@@ -513,6 +513,44 @@ class TestCLI(TestCase):
         self.assertIn('a fake pushTransactionResp', result.output.strip())
 
     @mock.patch('qrl.cli.qrl_pb2_grpc.PublicAPIStub', autospec=True)
+    def test_tx_transfer_ots_index_checked_with_node(self, mock_stub):
+        def ots_resp(used_indexes):
+            bitfield = [b'\x00'] * config.dev.ots_bitfield_size
+            for i in used_indexes:
+                bitfield[i >> 3] = bytes([bitfield[i >> 3][0] | (1 << (i % 8))])
+            return qrl_pb2.GetOTSResp(ots_bitfield_by_page=[qrl_pb2.OTSBitfieldByPage(ots_bitfield=bitfield,
+                                                                                      page_number=1)])
+
+        m_push_transaction_resp = mock.MagicMock(name='a fake pushTransactionResp', error_code=3)
+        mock_stub_instance = mock.MagicMock(**{"PushTransaction.return_value": m_push_transaction_resp})
+        mock_stub.return_value = mock_stub_instance
+
+        args = ["tx_transfer", "--src=0", "--master=", "--dsts={}".format(qaddr_1), "--amounts=1",
+                "--message_data=", "--fee=0", "--ots_key_index=3"]
+
+        # The node has the index recorded as used: nothing is signed or pushed
+        mock_stub_instance.GetOTS.return_value = ots_resp([3])
+        result = self.runner.invoke(qrl_cli, args)
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn('already used', result.output)
+        self.assertNotIn('signature', result.output)
+        mock_stub_instance.PushTransaction.assert_not_called()
+
+        # The node has other indexes recorded as used, but not this one
+        mock_stub_instance.GetOTS.return_value = ots_resp([2, 4])
+        result = self.runner.invoke(qrl_cli, args)
+        self.assertEqual(result.exit_code, 0)
+        self.assertIn('as unused', result.output)
+        self.assertIn('a fake pushTransactionResp', result.output)
+
+        # The node cannot be asked: the user is told, and the transaction is still signed
+        mock_stub_instance.GetOTS.side_effect = Exception('unavailable')
+        result = self.runner.invoke(qrl_cli, args)
+        self.assertEqual(result.exit_code, 0)
+        self.assertIn('Could not check', result.output)
+        self.assertIn('a fake pushTransactionResp', result.output)
+
+    @mock.patch('qrl.cli.qrl_pb2_grpc.PublicAPIStub', autospec=True)
     def test_tx_transfer_encrypted_wallet(self, mock_stub):
         tx_pbdata_serialized_to_string = b"\n\x02\\n\x1aC\x01\x02\x00\x80\x9dg/U\xb1N\xf2_\x0e~j%\xb2\x15\x05\xa7y\x19\x8f\xc0>\x05`\x90\xe3>\xaa\x9a(\xd3\xc7U\x91\xbab\x90{\xaa^\xadQ\xca\xbf\xd3\xbc\xd9\x93\xf0:D\xca\xd8v\x97\x08\xa8x\x9c-\n4\xd6e:,\n'\x01\x06\x00\x95O\x16\xafx\xe3\x94Y\rc\x7f\x10D\xcd\x9f\xaf<\xc7\xf4\xa2\x93f\xaa\r\x8c\xa3 \xe40\x0bZ\xfe\xb0xy\xbb\x12\x01\x00"  # noqa
         mock_tx = qrl_pb2.Transaction()
@@ -590,6 +628,19 @@ class TestCLI(TestCase):
         ])
         self.assertEqual(result.exit_code, 1)
         self.assertIn('dsts and amounts should be the same length', result.output.strip())
+
+        # Without --ots_key_index the index is asked for, and the typed index is the one used
+        result = self.runner.invoke(qrl_cli, [
+            "tx_transfer",
+            "--src=0",
+            "--master=",
+            "--dsts={}".format(qaddr_1),
+            "--amounts=1",
+            "--message_data=",
+            "--fee=0"
+        ], input='3\n')
+        self.assertIn('OTS key index', result.output)
+        self.assertIn('"signature": "00000003', result.output)
 
     @mock.patch('qrl.cli.qrl_pb2_grpc.PublicAPIStub', autospec=True)
     def test_tx_token(self, mock_stub):
@@ -705,7 +756,7 @@ class TestCLI(TestCase):
 
         print(result.output)
         self.assertEqual(result.exit_code, 0)
-        self.assertEqual(result.output.strip(), 'This was a test')
+        self.assertIn('This was a test', result.output.strip())
 
     @mock.patch('qrl.cli.qrl_pb2_grpc.PublicAPIStub', autospec=True)
     def test_tx_transfertoken_invalid_input(self, mock_stub):
